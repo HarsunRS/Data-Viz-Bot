@@ -1,0 +1,321 @@
+@import "tailwindcss";
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   Design System: Claude / Anthropic-inspired warm parchment aesthetic
+   Primary canvas: Parchment (#f5f4ed) — warm cream, not a screen color
+   Accent: Terracotta (#c96442) — earthy, deliberately un-tech
+   All neutrals are warm-toned (yellow-brown undertone, never cool blue-gray)
+   Sidebar remains dark (Near Black #141413) for contrast
+───────────────────────────────────────────────────────────────────────────── */
+
+:root {
+  /* ── Backgrounds (light parchment theme) ── */
+  --bg-primary:   #f5f4ed;   /* Parchment — page canvas */
+  --bg-secondary: #faf9f5;   /* Ivory — panels, cards */
+  --bg-tertiary:  #f0eee6;   /* Border Cream — input fields, nested containers */
+  --bg-elevated:  #ffffff;   /* Pure White — highest elevation */
+  --bg-surface:   #e8e6dc;   /* Warm Sand — chips, surface elements */
+  --bg-hover:     rgba(0, 0, 0, 0.04); /* Subtle hover tint on light surfaces */
+
+  /* ── Text (all warm-toned, no cool grays) ── */
+  --text-primary:   #141413; /* Anthropic Near Black */
+  --text-secondary: #4d4c48; /* Charcoal Warm */
+  --text-tertiary:  #5e5d59; /* Olive Gray */
+  --text-muted:     #87867f; /* Stone Gray */
+
+  /* ── Borders ── */
+  --border-primary:  #f0eee6; /* Border Cream — gentle containment */
+  --border-secondary: #e8e6dc; /* Border Warm — prominent dividers */
+  --border-subtle:   #f7f6f1; /* Barely visible */
+
+  /* ── Accent: Terracotta Brand ── */
+  --accent:        #c96442;
+  --accent-hover:  #d97757; /* Coral Accent — lighter warm variant */
+  --accent-subtle: rgba(201, 100, 66, 0.10);
+  --accent-glow:   rgba(201, 100, 66, 0.22);
+
+  /* ── Status ── */
+  --success: #3d7a3a;
+  --warning: #b07c2a;
+  --error:   #b53333; /* Error Crimson — warm red, not alarming */
+
+  /* ── Chat bubbles ── */
+  --user-bubble:             #30302e; /* Dark Surface — stands out on parchment */
+  --user-bubble-text:        #faf9f5; /* Ivory */
+  --assistant-bubble:        #ffffff; /* Pure White */
+  --assistant-bubble-text:   #141413; /* Near Black */
+  --assistant-bubble-border: #f0eee6; /* Border Cream */
+
+  /* ── Sidebar (dark panel — Near Black) ── */
+  --sidebar-bg:             #141413;
+  --sidebar-surface:        #1e1e1c;
+  --sidebar-hover:          #2a2a27;
+  --sidebar-border:         #30302e;
+  --sidebar-text:           #faf9f5; /* Ivory */
+  --sidebar-text-secondary: #b0aea5; /* Warm Silver */
+  --sidebar-text-muted:     #6b6965;
+  --sidebar-accent:         #c96442; /* Terracotta on dark */
+  --sidebar-accent-subtle:  rgba(201, 100, 66, 0.15);
+  --sidebar-accent-text:    #d97757; /* Coral for readable text on dark */
+
+  /* ── Layout ── */
+  --sidebar-width:           260px;
+  --sidebar-collapsed-width: 68px;
+
+  /* ── Radii ── */
+  --radius-sm:   8px;
+  --radius-md:   12px;
+  --radius-lg:   16px;
+  --radius-xl:   20px;
+  --radius-full: 9999px;
+
+  /* ── Focus — only cool color in system, for accessibility ── */
+  --focus-ring: #3898ec;
+}
+
+@theme inline {
+  --color-background: var(--bg-primary);
+  --color-foreground: var(--text-primary);
+  --font-sans:  var(--font-geist-sans);
+  --font-mono:  var(--font-geist-mono);
+  --font-serif: var(--font-lora);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+/* ─── Focus Visible ──────────────────────────────────────────────────────────*/
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+input:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+/* ─── Scrollbar ─────────────────────────────────────────────────────────────*/
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-secondary);
+  border-radius: 10px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* ─── Glass Panels ──────────────────────────────────────────────────────────*/
+.glass-panel {
+  background: rgba(250, 249, 245, 0.82);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  border: 1px solid var(--border-primary);
+}
+
+.glass-panel-light {
+  background: rgba(255, 255, 255, 0.70);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-primary);
+}
+
+/* ─── Markdown Content Styles ───────────────────────────────────────────────*/
+.markdown-content {
+  font-size: 14px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.markdown-content p {
+  margin-bottom: 0.6em;
+}
+.markdown-content p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-content strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.markdown-content em {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.markdown-content code {
+  background: rgba(201, 100, 66, 0.08);
+  color: var(--accent);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 0.88em;
+  font-family: var(--font-geist-mono);
+}
+
+.markdown-content pre {
+  background: #f0eee6 !important;
+  border: 1px solid var(--border-secondary);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  margin: 12px 0;
+  overflow-x: auto;
+}
+
+.markdown-content pre code {
+  background: none;
+  color: var(--text-primary);
+  padding: 0;
+  font-size: 0.85em;
+}
+
+.markdown-content ul,
+.markdown-content ol {
+  padding-left: 1.5em;
+  margin: 0.5em 0;
+}
+
+.markdown-content li {
+  margin: 0.25em 0;
+}
+
+.markdown-content blockquote {
+  border-left: 3px solid var(--accent);
+  padding-left: 12px;
+  margin: 8px 0;
+  color: var(--text-secondary);
+}
+
+.markdown-content h1,
+.markdown-content h2,
+.markdown-content h3 {
+  font-family: var(--font-lora), Georgia, serif;
+  font-weight: 500;
+  color: var(--text-primary);
+  margin-top: 1em;
+  margin-bottom: 0.4em;
+}
+
+.markdown-content h1 { font-size: 1.3em; }
+.markdown-content h2 { font-size: 1.15em; }
+.markdown-content h3 { font-size: 1.05em; }
+
+.markdown-content table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 0.88em;
+}
+
+.markdown-content th,
+.markdown-content td {
+  border: 1px solid var(--border-secondary);
+  padding: 8px 12px;
+  text-align: left;
+}
+
+.markdown-content th {
+  background: var(--bg-surface);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.markdown-content td {
+  color: var(--text-secondary);
+}
+
+/* ─── Animations ────────────────────────────────────────────────────────────*/
+@keyframes pulse-glow {
+  0%, 100% { box-shadow: 0 0 0 0 var(--accent-glow); }
+  50%       { box-shadow: 0 0 16px 3px var(--accent-glow); }
+}
+
+@keyframes shimmer {
+  0%   { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+@keyframes float-up {
+  0%   { opacity: 0; transform: translateY(8px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.animate-pulse-glow {
+  animation: pulse-glow 2.5s ease-in-out infinite;
+}
+
+.animate-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 25%,
+    var(--bg-tertiary) 50%,
+    var(--bg-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.5s ease-in-out infinite;
+}
+
+.animate-float-up {
+  animation: float-up 0.3s ease-out forwards;
+}
+
+/* ─── Typing Indicator ──────────────────────────────────────────────────────*/
+.typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+  animation: typing-bounce 1.4s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.2s; }
+.typing-dot:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30%            { transform: translateY(-6px); opacity: 1; }
+}
+
+/* ─── Plotly overrides ──────────────────────────────────────────────────────*/
+.js-plotly-plot .plotly .modebar {
+  background: transparent !important;
+}
+.js-plotly-plot .plotly .modebar-btn path {
+  fill: var(--text-tertiary) !important;
+}
+.js-plotly-plot .plotly .modebar-btn:hover path {
+  fill: var(--text-primary) !important;
+}
+
+/* ─── Reduced motion ────────────────────────────────────────────────────────*/
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animate-pulse-glow,
+  .animate-shimmer,
+  .animate-float-up,
+  .typing-dot {
+    animation: none !important;
+  }
+}
