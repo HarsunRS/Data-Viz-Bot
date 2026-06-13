@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback, memo } from "react";
-import { Send, Paperclip, Loader2, Sparkles, AlertCircle } from "lucide-react";
+import { Send, Paperclip, Loader2, Sparkles, AlertCircle, Link2, FileText, Database } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -12,6 +12,7 @@ export type Message = {
     id: string;
     role: "user" | "assistant";
     content: string;
+    suggestions?: string[];
 };
 
 export type ChatSession = {
@@ -22,6 +23,16 @@ export type ChatSession = {
     dataRows: string;
     createdAt: number;
 };
+
+// Structural interface matching page.tsx's Dataset — defined locally to avoid
+// a circular import (page.tsx already imports ChatInterface).
+export interface DatasetSource {
+    id: string;
+    name: string;
+    rows: Record<string, unknown>[];
+    columns: string[];
+    source: "file" | "sample" | "connector";
+}
 
 const STORAGE_KEY = "dataviz-chat-sessions";
 const ACTIVE_SESSION_KEY = "dataviz-active-session";
@@ -127,6 +138,170 @@ function sanitizeLLMJson(raw: string): string {
     return s;
 }
 
+// ─── Upload analysis helpers ──────────────────────────────────────────────────
+
+function computeAggregations(
+    data: Record<string, unknown>[],
+    fields: string[],
+    schema: Record<string, string>
+): string {
+    const numericFields = fields.filter((f) => schema[f] === "number");
+    const catFields = fields.filter((f) => schema[f] === "string" || schema[f] === "date");
+    if (numericFields.length === 0) return "";
+
+    const fmt = (n: number) => Math.round(n * 1000) / 1000;
+    const lines: string[] = [];
+
+    // Overall totals & averages from every row
+    const totals: Record<string, number> = {};
+    const counts: Record<string, number> = {};
+    for (const f of numericFields) {
+        const vals = data.map((r) => Number(r[f])).filter((v) => !isNaN(v) && isFinite(v));
+        totals[f] = vals.reduce((a, b) => a + b, 0);
+        counts[f] = vals.length;
+    }
+    lines.push(`Total rows processed: ${data.length}`);
+    lines.push(`Totals:   ${numericFields.map((f) => `${f}=${fmt(totals[f])}`).join("  |  ")}`);
+    lines.push(`Averages: ${numericFields.map((f) => `${f}=${fmt(counts[f] ? totals[f] / counts[f] : 0)}`).join("  |  ")}`);
+
+    // Group-by sums for each categorical / date column
+    for (const cat of catFields.slice(0, 4)) {
+        const groups: Record<string, Record<string, number>> = {};
+        const order: string[] = [];
+        for (const row of data) {
+            const key = String(row[cat] ?? "(empty)");
+            if (!groups[key]) { groups[key] = {}; order.push(key); }
+            for (const f of numericFields) {
+                groups[key][f] = (groups[key][f] ?? 0) + (Number(row[f]) || 0);
+            }
+        }
+        lines.push(`\nGrouped by "${cat}" (${order.length} unique values — summed across all rows):`);
+        for (const key of order) {
+            const vals = numericFields.map((f) => `${f}=${fmt(groups[key][f] ?? 0)}`).join(", ");
+            lines.push(`  "${key}": { ${vals} }`);
+        }
+    }
+    return lines.join("\n");
+}
+
+function computeStats(
+    data: Record<string, unknown>[],
+    fields: string[],
+    schema: Record<string, string>
+): Record<string, { min: number; max: number; mean: number; median: number }> {
+    const stats: Record<string, { min: number; max: number; mean: number; median: number }> = {};
+    for (const field of fields) {
+        if (schema[field] !== "number") continue;
+        const values = data.map((r) => Number(r[field])).filter((v) => !isNaN(v));
+        if (values.length < 2) continue;
+        const sorted = [...values].sort((a, b) => a - b);
+        const sum = sorted.reduce((a, b) => a + b, 0);
+        const mid = Math.floor(sorted.length / 2);
+        stats[field] = {
+            min: sorted[0],
+            max: sorted[sorted.length - 1],
+            mean: sum / sorted.length,
+            median: sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid],
+        };
+    }
+    return stats;
+}
+
+function formatStatsMarkdown(
+    stats: Record<string, { min: number; max: number; mean: number; median: number }>
+): string {
+    const cols = Object.keys(stats);
+    if (cols.length === 0) return "";
+    const fmt = (n: number) =>
+        n % 1 === 0
+            ? n.toLocaleString()
+            : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    const rows = cols
+        .map((c) => `| ${c} | ${fmt(stats[c].min)} | ${fmt(stats[c].max)} | ${fmt(stats[c].mean)} | ${fmt(stats[c].median)} |`)
+        .join("\n");
+    return `\n\n**Column Statistics**\n\n| Column | Min | Max | Mean | Median |\n|--------|-----|-----|------|--------|\n${rows}`;
+}
+
+function generateChartSuggestions(fields: string[], schema: Record<string, string>): string[] {
+    const num = fields.filter((f) => schema[f] === "number");
+    const cat = fields.filter((f) => schema[f] === "string" || schema[f] === "date");
+    const out: string[] = [];
+    if (cat.length > 0 && num.length > 0) {
+        out.push(`Bar chart of ${num[0]} by ${cat[0]}`);
+        out.push(
+            num.length > 1
+                ? `Compare ${num[0]} and ${num[1]} over ${cat[0]}`
+                : `Line chart of ${num[0]} over ${cat[0]}`
+        );
+    }
+    if (cat.length > 0 && num.length > 0) out.push(`Pie chart of ${num[0]} by ${cat[0]}`);
+    out.push("Give me 3 charts that best summarize this dataset");
+    return [...new Set(out)].slice(0, 4);
+}
+
+// ─── Multi-dataset context builder ───────────────────────────────────────────
+// Builds the contextData + dataRows strings for the LLM when the user has
+// selected specific datasets from the source selector.
+
+function inferFieldType(value: unknown): string {
+    if (value === null || value === undefined) return "unknown";
+    if (typeof value === "number") return "number";
+    if (typeof value === "boolean") return "boolean";
+    if (typeof value === "string") {
+        if (!isNaN(Number(value)) && value.trim() !== "") return "number";
+        return "string";
+    }
+    return typeof value;
+}
+
+function buildLLMContext(datasets: DatasetSource[]): { contextData: string; dataRows: string } {
+    if (datasets.length === 0) return { contextData: "", dataRows: "" };
+
+    const contextParts: string[] = [];
+    const allSampleRows: Record<string, unknown>[] = [];
+    const rowsPerDs = Math.max(5, Math.floor(80 / datasets.length));
+    const multi = datasets.length > 1;
+
+    for (const ds of datasets) {
+        const schema: Record<string, string> = {};
+        for (const col of ds.columns) {
+            const sample = ds.rows.find((r) => r[col] != null && r[col] !== "");
+            schema[col] = sample ? inferFieldType(sample[col]) : "unknown";
+        }
+
+        const aggs = computeAggregations(ds.rows, ds.columns, schema);
+
+        contextParts.push(
+            [
+                multi ? `=== Dataset: ${ds.name} ===` : `Filename: ${ds.name}`,
+                `Total Rows: ${ds.rows.length}`,
+                `Columns: ${ds.columns.length}`,
+                `Schema:\n${JSON.stringify(schema, null, 2)}`,
+                aggs
+                    ? `\nPRE-COMPUTED AGGREGATIONS (from ALL ${ds.rows.length} rows — use these exact values for charts):\n${aggs}`
+                    : "",
+            ]
+                .filter(Boolean)
+                .join("\n")
+        );
+
+        const sample = ds.rows
+            .slice(0, rowsPerDs)
+            .map((row) => (multi ? { _source: ds.name, ...row } : row));
+        allSampleRows.push(...sample);
+    }
+
+    const truncated = datasets.some((ds) => ds.rows.length > rowsPerDs);
+    return {
+        contextData: contextParts.join("\n\n"),
+        dataRows:
+            JSON.stringify(allSampleRows) +
+            (truncated
+                ? `\n... (sample only — use PRE-COMPUTED AGGREGATIONS for chart values)`
+                : ""),
+    };
+}
+
 // ─── Static data ──────────────────────────────────────────────────────────────
 
 const defaultMessage: Message = {
@@ -206,14 +381,19 @@ function renderContent(content: string) {
 
 interface ChatInterfaceProps {
     onChartGenerated: (chart: unknown) => void;
-    onDataUploaded: (rows: Record<string, unknown>[], columns: string[]) => void;
+    onDataUploaded: (rows: Record<string, unknown>[], columns: string[], name: string, source: "file" | "sample" | "connector") => void;
     activeSessionId: string | null;
     newChatSignal: number;
     onSessionChange: (sessionId: string) => void;
     onSessionsUpdate: (sessions: ChatSession[]) => void;
+    // All datasets loaded in this page session — drives the source selector
+    datasets?: DatasetSource[];
     // File / sample data triggered from the WelcomeView in the top pane
     externalFile?: { file: File; id: number } | null;
     externalSample?: { type: "sales" | "stocks" | "weather"; id: number } | null;
+    // Live connector data (Google Sheets / Airtable / SQL)
+    externalConnectorData?: { rows: Record<string, unknown>[]; columns: string[]; sourceName: string; id: number } | null;
+    onConnectorOpen?: () => void;
 }
 
 export function ChatInterface({
@@ -223,8 +403,11 @@ export function ChatInterface({
     newChatSignal,
     onSessionChange,
     onSessionsUpdate,
+    datasets,
     externalFile,
     externalSample,
+    externalConnectorData,
+    onConnectorOpen,
 }: ChatInterfaceProps) {
     const [sessions, setSessions] = useState<ChatSession[]>([]);
     const [currentSession, setCurrentSession] = useState<ChatSession | null>(null);
@@ -235,6 +418,9 @@ export function ChatInterface({
     const [mounted, setMounted] = useState(false);
     // Active model — initialised from saved settings, persisted on every change
     const [selectedModel, setSelectedModel] = useState<string>("qwen2.5-coder");
+    const [inputSuggestions, setInputSuggestions] = useState<string[]>([]);
+    // IDs of datasets selected for the next query (defaults to all)
+    const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>([]);
 
     const scrollRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef<HTMLInputElement>(null);
@@ -296,19 +482,65 @@ export function ChatInterface({
         onSessionChange(newSession.id);
         setInput("");
         setError(null);
+        setInputSuggestions([]);
     }, [newChatSignal]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // ── Handle file dropped in the WelcomeView top pane ────────────────────
+    // Always opens a brand-new session so the upload is never appended to
+    // a session that was restored from localStorage on page reload.
     useEffect(() => {
         if (!externalFile || !mounted) return;
-        handleFileUpload(externalFile.file);
+        const newSession = createNewSession();
+        setSessions((prev) => {
+            const updated = [newSession, ...prev];
+            saveSessions(updated);
+            queueMicrotask(() => onSessionsUpdate(updated));
+            return updated;
+        });
+        setCurrentSession(newSession);
+        setActiveSessionId(newSession.id);
+        onSessionChange(newSession.id);
+        setInput("");
+        setError(null);
+        setInputSuggestions([]);
+        handleFileUpload(externalFile.file, newSession);
     }, [externalFile?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // ── Handle sample data selected in the WelcomeView top pane ────────────
     useEffect(() => {
         if (!externalSample || !mounted) return;
-        handleSampleData(externalSample.type);
+        const newSession = createNewSession();
+        setSessions((prev) => {
+            const updated = [newSession, ...prev];
+            saveSessions(updated);
+            queueMicrotask(() => onSessionsUpdate(updated));
+            return updated;
+        });
+        setCurrentSession(newSession);
+        setActiveSessionId(newSession.id);
+        onSessionChange(newSession.id);
+        setInput("");
+        setError(null);
+        setInputSuggestions([]);
+        handleSampleData(externalSample.type, newSession);
     }, [externalSample?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // ── Handle live connector data ───────────────────────────────────────────
+    useEffect(() => {
+        if (!externalConnectorData || !mounted || !currentSession) return;
+        const { rows, columns, sourceName } = externalConnectorData;
+        const fileMsg: Message = {
+            id: Date.now().toString(),
+            role: "user",
+            content: `🔗 Connected to **${sourceName}**`,
+        };
+        const sessionSnapshot = { ...currentSession, messages: [...currentSession.messages, fileMsg] };
+        updateSession(sessionSnapshot);
+        setIsTyping(true);
+        setStatusText("Loading live data...");
+        const sessionAtCallTime = currentSession;
+        setTimeout(() => processData(rows, columns, sourceName, "Live", sessionAtCallTime), 400);
+    }, [externalConnectorData?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // ── Auto-scroll to bottom on new messages ───────────────────────────────
 
@@ -317,6 +549,36 @@ export function ChatInterface({
             scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
     }, [currentSession?.messages, isTyping]);
+
+    // ── Sync source selector when datasets prop changes ─────────────────────
+    // Auto-select any newly added dataset so new uploads are queried by default.
+    useEffect(() => {
+        if (!datasets || datasets.length === 0) return;
+        setSelectedDatasetIds((prev) => {
+            const existing = new Set(prev);
+            const updated = [...prev];
+            for (const ds of datasets) {
+                if (!existing.has(ds.id)) updated.push(ds.id);
+            }
+            // Also prune IDs whose dataset was removed
+            const allIds = new Set(datasets.map((d) => d.id));
+            return updated.filter((id) => allIds.has(id));
+        });
+    }, [datasets]);
+
+    // ── Dataset selection toggle helpers ────────────────────────────────────
+    const toggleDataset = useCallback((id: string) => {
+        setSelectedDatasetIds((prev) =>
+            prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+        );
+    }, []);
+
+    const toggleAllDatasets = useCallback(() => {
+        if (!datasets) return;
+        setSelectedDatasetIds((prev) =>
+            prev.length === datasets.length ? [] : datasets.map((d) => d.id)
+        );
+    }, [datasets]);
 
     // ── Session updater ─────────────────────────────────────────────────────
 
@@ -361,19 +623,20 @@ export function ChatInterface({
 
     // ── Send message ─────────────────────────────────────────────────────────
 
-    const handleSend = async (e?: React.FormEvent) => {
+    const handleSend = async (e?: React.FormEvent, overrideText?: string) => {
         if (e) e.preventDefault();
-        if (!input.trim() || !currentSession) return;
+        const textToSend = (overrideText !== undefined ? overrideText : input).trim();
+        if (!textToSend || !currentSession || isTyping) return;
 
         setError(null);
-        const newMsg: Message = { id: Date.now().toString(), role: "user", content: input };
+        const newMsg: Message = { id: Date.now().toString(), role: "user", content: textToSend };
         const updatedMessages = [...currentSession.messages, newMsg];
 
         // Auto-title from first user message
         const isFirstUserMsg =
             currentSession.messages.filter((m) => m.role === "user").length === 0;
         const title = isFirstUserMsg
-            ? input.slice(0, 40) + (input.length > 40 ? "…" : "")
+            ? textToSend.slice(0, 40) + (textToSend.length > 40 ? "…" : "")
             : currentSession.title;
 
         const updatedSession: ChatSession = { ...currentSession, messages: updatedMessages, title };
@@ -382,9 +645,19 @@ export function ChatInterface({
         setIsTyping(true);
         setStatusText("Analyzing data...");
 
-        // Use the model selected in the header dropdown.
-        // ollamaUrl still comes from settings (only configurable in Settings panel).
         const { ollamaUrl } = loadOllamaSettings();
+
+        // Build LLM context from user-selected datasets, or fall back to session context.
+        let contextData = currentSession.contextData;
+        let dataRows = currentSession.dataRows;
+        if (datasets && datasets.length > 0 && selectedDatasetIds.length > 0) {
+            const selected = datasets.filter((d) => selectedDatasetIds.includes(d.id));
+            if (selected.length > 0) {
+                const built = buildLLMContext(selected);
+                contextData = built.contextData;
+                dataRows = built.dataRows;
+            }
+        }
 
         try {
             const res = await fetch("/api/chat", {
@@ -392,8 +665,8 @@ export function ChatInterface({
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     messages: updatedMessages.filter((m) => m.id !== "welcome"),
-                    contextData: currentSession.contextData,
-                    dataRows: currentSession.dataRows,
+                    contextData,
+                    dataRows,
                     model: selectedModel,
                     ollamaUrl: ollamaUrl || undefined,
                 }),
@@ -494,13 +767,15 @@ export function ChatInterface({
         data: Record<string, unknown>[],
         fields: string[],
         fileName: string,
-        fileType: string
+        fileType: string,
+        sessionOverride?: ChatSession | null
     ) => {
+        const session = (sessionOverride ?? currentSession)!;
         if (data.length === 0) {
             const emptySession: ChatSession = {
-                ...currentSession!,
+                ...session,
                 messages: [
-                    ...currentSession!.messages,
+                    ...session.messages,
                     {
                         id: (Date.now() + 1).toString(),
                         role: "assistant",
@@ -521,47 +796,66 @@ export function ChatInterface({
             schema[field] = firstValid ? inferType(firstValid[field]) : "unknown";
         });
 
-        const schemaInfo = `Filename: ${fileName}\nTotal Rows: ${data.length}\nColumns: ${fields.length}\nSchema:\n${JSON.stringify(schema, null, 2)}`;
+        const aggregations = computeAggregations(data, fields, schema);
+        const schemaInfo = [
+            `Filename: ${fileName}`,
+            `Total Rows: ${data.length}`,
+            `Columns: ${fields.length}`,
+            `Schema:\n${JSON.stringify(schema, null, 2)}`,
+            aggregations
+                ? `\nPRE-COMPUTED AGGREGATIONS (calculated from ALL ${data.length} rows — use these exact values for chart data):\n${aggregations}`
+                : "",
+        ].filter(Boolean).join("\n");
 
-        // For manageable datasets send all rows; for larger ones send a sample + note
-        const MAX_ROWS_FOR_CONTEXT = 500;
+        // For small datasets send all rows so the LLM can see every value.
+        // For larger datasets send a short sample; chart values must come from the
+        // PRE-COMPUTED AGGREGATIONS above, not from this sample.
+        const MAX_FULL_ROWS = 100;
+        const SAMPLE_SIZE = 20;
         const dataRowsStr =
-            data.length <= MAX_ROWS_FOR_CONTEXT
+            data.length <= MAX_FULL_ROWS
                 ? JSON.stringify(data)
-                : JSON.stringify(data.slice(0, 50)) + `\n... (${data.length - 50} more rows)`;
+                : JSON.stringify(data.slice(0, SAMPLE_SIZE)) +
+                  `\n... (${data.length - SAMPLE_SIZE} more rows — use the PRE-COMPUTED AGGREGATIONS in the dataset context for chart values, NOT this sample)`;
+
+        const stats = computeStats(data, fields, schema);
+        const statsMarkdown = formatStatsMarkdown(stats);
+        const suggestions = generateChartSuggestions(fields, schema);
 
         const resultSession: ChatSession = {
-            ...currentSession!,
+            ...session,
             contextData: schemaInfo,
             dataRows: dataRowsStr,
             messages: [
-                ...currentSession!.messages,
+                ...session.messages,
                 {
                     id: (Date.now() + 1).toString(),
                     role: "assistant",
-                    // Fixed: previously had two "Columns" rows in the table
-                    content: `✅ Successfully parsed **${fileName}**\n\n| Metric | Value |\n|--------|-------|\n| Rows | ${data.length.toLocaleString()} |\n| Columns | ${fields.length} |\n| Fields | ${fields.join(", ")} |\n\nWhat kind of visualization would you like to see?`,
-                },
+                    content: `✅ Successfully parsed **${fileName}**\n\n| Metric | Value |\n|--------|-------|\n| Rows | ${data.length.toLocaleString()} |\n| Columns | ${fields.length} |\n| Fields | ${fields.join(", ")} |${statsMarkdown}`,
+                    suggestions,
+                } as Message,
             ],
         };
         updateSession(resultSession);
-        onDataUploaded(data as Record<string, unknown>[], fields);
+        setInputSuggestions(suggestions);
+        const sourceType = fileType === "Sample" ? "sample" : fileType === "Live" ? "connector" : "file";
+        onDataUploaded(data as Record<string, unknown>[], fields, fileName, sourceType);
         setIsTyping(false);
     };
 
     // ── File upload handler ──────────────────────────────────────────────────
 
     const handleFileUpload = useCallback(
-        (file: File) => {
-            if (!currentSession) return;
+        (file: File, sessionOverride?: ChatSession) => {
+            const session = sessionOverride ?? currentSession;
+            if (!session) return;
 
             const fileMsg: Message = {
                 id: Date.now().toString(),
                 role: "user",
                 content: `📎 Uploaded **${file.name}**`,
             };
-            // Capture current session before async ops to avoid stale-closure bugs
-            const sessionSnapshot = { ...currentSession, messages: [...currentSession.messages, fileMsg] };
+            const sessionSnapshot = { ...session, messages: [...session.messages, fileMsg] };
             updateSession(sessionSnapshot);
             setIsTyping(true);
 
@@ -579,7 +873,8 @@ export function ChatInterface({
                             results.data as Record<string, unknown>[],
                             fields,
                             file.name,
-                            "CSV"
+                            "CSV",
+                            sessionSnapshot
                         );
                     },
                 });
@@ -590,7 +885,7 @@ export function ChatInterface({
                         const json = JSON.parse(e.target?.result as string);
                         const data = Array.isArray(json) ? json : [json];
                         const fields = Object.keys(data[0] || {});
-                        processData(data, fields, file.name, "JSON");
+                        processData(data, fields, file.name, "JSON", sessionSnapshot);
                     } catch {
                         updateSession({
                             ...sessionSnapshot,
@@ -618,7 +913,7 @@ export function ChatInterface({
                             unknown
                         >[];
                         const fields = Object.keys(data[0] || {});
-                        processData(data, fields, file.name, "Excel");
+                        processData(data, fields, file.name, "Excel", sessionSnapshot);
                     } catch {
                         updateSession({
                             ...sessionSnapshot,
@@ -657,8 +952,9 @@ export function ChatInterface({
     // ── Sample data loader ───────────────────────────────────────────────────
 
     const handleSampleData = useCallback(
-        (type: "sales" | "stocks" | "weather") => {
-            if (!currentSession) return;
+        (type: "sales" | "stocks" | "weather", sessionOverride?: ChatSession) => {
+            const session = sessionOverride ?? currentSession;
+            if (!session) return;
             setIsTyping(true);
             setStatusText("Loading sample dataset...");
 
@@ -696,7 +992,7 @@ export function ChatInterface({
 
             setTimeout(() => {
                 const fields = Object.keys(data[0]);
-                processData(data, fields, fileName, "Sample");
+                processData(data, fields, fileName, "Sample", session);
             }, 800);
         },
         [currentSession] // eslint-disable-line react-hooks/exhaustive-deps
@@ -812,36 +1108,37 @@ export function ChatInterface({
                                 initial={{ opacity: 0, y: 8 }}
                                 animate={{ opacity: 1, y: 0 }}
                                 transition={{ duration: 0.25 }}
-                                className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                             >
-                                <div
-                                    className={`max-w-[88%] rounded-2xl px-4 py-3 ${
-                                        msg.role === "user" ? "rounded-br-md" : "rounded-bl-md"
-                                    }`}
-                                    role={msg.role === "assistant" ? "article" : undefined}
-                                    aria-label={msg.role === "user" ? "Your message" : "Assistant response"}
-                                    style={{
-                                        background:
-                                            msg.role === "user"
-                                                ? "var(--user-bubble)"
-                                                : "var(--assistant-bubble)",
-                                        color:
-                                            msg.role === "user"
-                                                ? "var(--user-bubble-text)"
-                                                : "var(--assistant-bubble-text)",
-                                        border:
-                                            msg.role === "assistant"
-                                                ? "1px solid var(--assistant-bubble-border)"
-                                                : "none",
-                                    }}
-                                >
-                                    {msg.role === "user" ? (
-                                        <p className="text-sm leading-relaxed whitespace-pre-wrap">
-                                            {msg.content}
-                                        </p>
-                                    ) : (
-                                        renderContent(msg.content)
-                                    )}
+                                <div className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
+                                    <div
+                                        className={`max-w-[88%] rounded-2xl px-4 py-3 ${
+                                            msg.role === "user" ? "rounded-br-md" : "rounded-bl-md"
+                                        }`}
+                                        role={msg.role === "assistant" ? "article" : undefined}
+                                        aria-label={msg.role === "user" ? "Your message" : "Assistant response"}
+                                        style={{
+                                            background:
+                                                msg.role === "user"
+                                                    ? "var(--user-bubble)"
+                                                    : "var(--assistant-bubble)",
+                                            color:
+                                                msg.role === "user"
+                                                    ? "var(--user-bubble-text)"
+                                                    : "var(--assistant-bubble-text)",
+                                            border:
+                                                msg.role === "assistant"
+                                                    ? "1px solid var(--assistant-bubble-border)"
+                                                    : "none",
+                                        }}
+                                    >
+                                        {msg.role === "user" ? (
+                                            <p className="text-sm leading-relaxed whitespace-pre-wrap">
+                                                {msg.content}
+                                            </p>
+                                        ) : (
+                                            renderContent(msg.content)
+                                        )}
+                                    </div>
                                 </div>
                             </motion.div>
                         ))}
@@ -902,6 +1199,115 @@ export function ChatInterface({
                     background: `linear-gradient(to top, var(--bg-secondary) 60%, transparent)`,
                 }}
             >
+                <AnimatePresence>
+                    {input === "" && !isTyping && inputSuggestions.length > 0 && (
+                        <motion.div
+                            key="input-suggestions"
+                            initial={{ opacity: 0, y: 4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0, y: 4 }}
+                            transition={{ duration: 0.2 }}
+                            className="flex flex-wrap gap-1.5 mb-2 px-1"
+                        >
+                            {inputSuggestions.map((s, i) => (
+                                <button
+                                    key={i}
+                                    type="button"
+                                    onClick={() => handleSend(undefined, s)}
+                                    className="text-xs px-3 py-1.5 rounded-full transition-all"
+                                    style={{
+                                        background: "var(--bg-tertiary)",
+                                        border: "1px solid var(--border-secondary)",
+                                        color: "var(--text-secondary)",
+                                    }}
+                                    onMouseEnter={(e) => {
+                                        e.currentTarget.style.borderColor = "var(--accent)";
+                                        e.currentTarget.style.color = "var(--accent)";
+                                        e.currentTarget.style.background = "var(--accent-subtle)";
+                                    }}
+                                    onMouseLeave={(e) => {
+                                        e.currentTarget.style.borderColor = "var(--border-secondary)";
+                                        e.currentTarget.style.color = "var(--text-secondary)";
+                                        e.currentTarget.style.background = "var(--bg-tertiary)";
+                                    }}
+                                >
+                                    {s}
+                                </button>
+                            ))}
+                        </motion.div>
+                    )}
+                </AnimatePresence>
+
+                {/* ── Data source selector ── */}
+                <AnimatePresence>
+                    {datasets && datasets.length > 1 && (
+                        <motion.div
+                            key="source-selector"
+                            initial={{ opacity: 0, y: 4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0, y: 4 }}
+                            transition={{ duration: 0.2 }}
+                            className="flex flex-wrap items-center gap-1.5 mb-2 px-1"
+                        >
+                            <span
+                                className="text-[11px] font-semibold flex-shrink-0 mr-0.5"
+                                style={{ color: "var(--text-muted)" }}
+                            >
+                                Query:
+                            </span>
+                            {/* All toggle */}
+                            <button
+                                type="button"
+                                onClick={toggleAllDatasets}
+                                className="text-[11px] px-2.5 py-1 rounded-full font-semibold transition-all flex-shrink-0"
+                                style={{
+                                    background: selectedDatasetIds.length === datasets.length
+                                        ? "var(--accent)"
+                                        : "var(--bg-tertiary)",
+                                    border: `1px solid ${selectedDatasetIds.length === datasets.length ? "var(--accent)" : "var(--border-secondary)"}`,
+                                    color: selectedDatasetIds.length === datasets.length ? "#fff" : "var(--text-secondary)",
+                                }}
+                            >
+                                All
+                            </button>
+                            {datasets.map((ds) => {
+                                const isSelected = selectedDatasetIds.includes(ds.id);
+                                const Icon = ds.source === "connector" ? Database : ds.source === "sample" ? Sparkles : FileText;
+                                return (
+                                    <button
+                                        key={ds.id}
+                                        type="button"
+                                        onClick={() => toggleDataset(ds.id)}
+                                        title={ds.name}
+                                        className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-full transition-all"
+                                        style={{
+                                            maxWidth: "160px",
+                                            background: isSelected ? "var(--accent-subtle)" : "var(--bg-tertiary)",
+                                            border: `1px solid ${isSelected ? "var(--accent-glow)" : "var(--border-secondary)"}`,
+                                            color: isSelected ? "var(--accent)" : "var(--text-muted)",
+                                        }}
+                                        onMouseEnter={(e) => {
+                                            if (!isSelected) {
+                                                e.currentTarget.style.borderColor = "var(--accent-glow)";
+                                                e.currentTarget.style.color = "var(--accent)";
+                                            }
+                                        }}
+                                        onMouseLeave={(e) => {
+                                            if (!isSelected) {
+                                                e.currentTarget.style.borderColor = "var(--border-secondary)";
+                                                e.currentTarget.style.color = "var(--text-muted)";
+                                            }
+                                        }}
+                                    >
+                                        <Icon size={10} aria-hidden="true" className="flex-shrink-0" />
+                                        <span className="truncate">{ds.name}</span>
+                                    </button>
+                                );
+                            })}
+                        </motion.div>
+                    )}
+                </AnimatePresence>
+
                 <form
                     onSubmit={handleSend}
                     className="relative flex items-center rounded-xl overflow-hidden transition-all"
@@ -911,33 +1317,59 @@ export function ChatInterface({
                     }}
                     aria-label="Send a message"
                 >
-                    {/* "Add files" button — replaces the old hidden paperclip icon.
-                        Visible with a label so users know they can attach more files
-                        after the initial upload in the WelcomeView. */}
-                    <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="ml-2 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold flex-shrink-0 transition-all"
-                        aria-label="Add a file (CSV, JSON, or Excel)"
-                        style={{
-                            background: "var(--bg-hover)",
-                            color: "var(--text-tertiary)",
-                            border: "1px solid var(--border-primary)",
-                        }}
-                        onMouseEnter={(e) => {
-                            e.currentTarget.style.background = "var(--accent-subtle)";
-                            e.currentTarget.style.color = "var(--accent-hover)";
-                            e.currentTarget.style.borderColor = "rgba(201,100,66,0.3)";
-                        }}
-                        onMouseLeave={(e) => {
-                            e.currentTarget.style.background = "var(--bg-hover)";
-                            e.currentTarget.style.color = "var(--text-tertiary)";
-                            e.currentTarget.style.borderColor = "var(--border-primary)";
-                        }}
-                    >
-                        <Paperclip size={12} aria-hidden="true" />
-                        <span>Add files</span>
-                    </button>
+                    {/* Add files + Live Data buttons */}
+                    <div className="ml-2 flex items-center gap-1.5 flex-shrink-0">
+                        <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all"
+                            aria-label="Add a file (CSV, JSON, or Excel)"
+                            style={{
+                                background: "var(--bg-hover)",
+                                color: "var(--text-tertiary)",
+                                border: "1px solid var(--border-primary)",
+                            }}
+                            onMouseEnter={(e) => {
+                                e.currentTarget.style.background = "var(--accent-subtle)";
+                                e.currentTarget.style.color = "var(--accent-hover)";
+                                e.currentTarget.style.borderColor = "rgba(201,100,66,0.3)";
+                            }}
+                            onMouseLeave={(e) => {
+                                e.currentTarget.style.background = "var(--bg-hover)";
+                                e.currentTarget.style.color = "var(--text-tertiary)";
+                                e.currentTarget.style.borderColor = "var(--border-primary)";
+                            }}
+                        >
+                            <Paperclip size={12} aria-hidden="true" />
+                            <span>Add files</span>
+                        </button>
+                        {onConnectorOpen && (
+                            <button
+                                type="button"
+                                onClick={onConnectorOpen}
+                                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all"
+                                aria-label="Connect a live data source"
+                                style={{
+                                    background: "var(--bg-hover)",
+                                    color: "var(--text-tertiary)",
+                                    border: "1px solid var(--border-primary)",
+                                }}
+                                onMouseEnter={(e) => {
+                                    e.currentTarget.style.background = "var(--accent-subtle)";
+                                    e.currentTarget.style.color = "var(--accent-hover)";
+                                    e.currentTarget.style.borderColor = "rgba(201,100,66,0.3)";
+                                }}
+                                onMouseLeave={(e) => {
+                                    e.currentTarget.style.background = "var(--bg-hover)";
+                                    e.currentTarget.style.color = "var(--text-tertiary)";
+                                    e.currentTarget.style.borderColor = "var(--border-primary)";
+                                }}
+                            >
+                                <Link2 size={12} aria-hidden="true" />
+                                <span>Live Data</span>
+                            </button>
+                        )}
+                    </div>
                     <input
                         ref={fileInputRef}
                         type="file"

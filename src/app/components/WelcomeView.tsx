@@ -2,11 +2,12 @@
 
 import { useState, useRef } from "react";
 import { motion } from "framer-motion";
-import { UploadCloud, BarChart3, TrendingUp, Cloud } from "lucide-react";
+import { UploadCloud, BarChart3, TrendingUp, Cloud, Link2 } from "lucide-react";
 
 interface WelcomeViewProps {
     onFileAccept: (file: File) => void;
     onSampleData: (type: "sales" | "stocks" | "weather") => void;
+    onConnectorOpen: () => void;
 }
 
 const SAMPLES = [
@@ -38,7 +39,7 @@ const SAMPLES = [
 
 const MAX_FILE_SIZE_MB = 50;
 
-export function WelcomeView({ onFileAccept, onSampleData }: WelcomeViewProps) {
+export function WelcomeView({ onFileAccept, onSampleData, onConnectorOpen }: WelcomeViewProps) {
     const [isDragging, setIsDragging] = useState(false);
     const [sizeError, setSizeError] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -258,6 +259,49 @@ export function WelcomeView({ onFileAccept, onSampleData }: WelcomeViewProps) {
                         </motion.button>
                     ))}
                 </div>
+
+                {/* Connect Live Source */}
+                <div className="w-full mt-4 flex items-center gap-3">
+                    <div className="flex-1 h-px" style={{ background: "var(--border-secondary)" }} />
+                    <span className="text-[10px] font-bold uppercase tracking-widest" style={{ color: "var(--text-muted)" }}>
+                        or
+                    </span>
+                    <div className="flex-1 h-px" style={{ background: "var(--border-secondary)" }} />
+                </div>
+
+                <motion.button
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ delay: 0.35, duration: 0.3 }}
+                    whileHover={{ scale: 1.015 }}
+                    whileTap={{ scale: 0.98 }}
+                    onClick={onConnectorOpen}
+                    className="w-full flex items-center justify-center gap-2.5 px-5 py-3 rounded-2xl text-sm font-semibold transition-all mt-1"
+                    style={{
+                        background: "var(--bg-secondary)",
+                        border: "1px solid var(--border-secondary)",
+                        color: "var(--text-secondary)",
+                    }}
+                    onMouseEnter={(e) => {
+                        e.currentTarget.style.borderColor = "var(--accent)";
+                        e.currentTarget.style.color = "var(--accent)";
+                        e.currentTarget.style.background = "var(--accent-subtle)";
+                    }}
+                    onMouseLeave={(e) => {
+                        e.currentTarget.style.borderColor = "var(--border-secondary)";
+                        e.currentTarget.style.color = "var(--text-secondary)";
+                        e.currentTarget.style.background = "var(--bg-secondary)";
+                    }}
+                >
+                    <Link2 size={15} />
+                    Connect Live Source
+                    <span
+                        className="text-[10px] font-bold px-2 py-0.5 rounded-full ml-1"
+                        style={{ background: "var(--accent-subtle)", color: "var(--accent)" }}
+                    >
+                        Google Sheets · Airtable · PostgreSQL
+                    </span>
+                </motion.button>
             </motion.div>
         </motion.div>
     );

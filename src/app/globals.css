@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@import "react-grid-layout/css/styles.css";
+@import "react-resizable/css/styles.css";
 
 /* ─────────────────────────────────────────────────────────────────────────────
    Design System: Claude / Anthropic-inspired warm parchment aesthetic
@@ -299,6 +301,21 @@ textarea:focus-visible {
 }
 .js-plotly-plot .plotly .modebar-btn:hover path {
   fill: var(--text-primary) !important;
+}
+
+/* ─── react-grid-layout overrides ──────────────────────────────────────────*/
+.react-grid-item.react-grid-placeholder {
+  background: var(--accent) !important;
+  opacity: 0.12 !important;
+  border-radius: 16px;
+}
+.react-grid-item > .react-resizable-handle::after {
+  border-color: var(--accent) !important;
+  opacity: 0.6;
+}
+.react-grid-item.react-draggable-dragging {
+  box-shadow: 0 8px 32px rgba(201,100,66,0.18);
+  opacity: 0.92;
 }
 
 /* ─── Reduced motion ────────────────────────────────────────────────────────*/
